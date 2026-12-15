@@ -48,7 +48,7 @@ export class Renderer {
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.disable(gl.CULL_FACE);
   }
-  texture(img) {
+  texture(img, overlays) {
     const video = img.tagName === "VIDEO",
       gl = this.gl;
     let entry = this.textures.get(img);
@@ -72,10 +72,10 @@ export class Renderer {
     }
     gl.bindTexture(gl.TEXTURE_2D, entry.texture);
     if (video && img.readyState < 2) return entry.texture;
-    let source = img;
+    let source = overlays?.get(img) ?? img;
     if (entry.scaled) {
       source = entry.scaled;
-      source.getContext("2d").drawImage(img, 0, 0, source.width, source.height);
+      source.getContext("2d").drawImage(overlays?.get(img) ?? img, 0, 0, source.width, source.height);
     }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -128,7 +128,7 @@ export class Renderer {
         "Этот размер слишком велик для растрового экспорта на устройстве. Уменьшите размер PNG или экспортируйте SVG.",
       );
   }
-  draw(flags, o, width, height, exporting = false) {
+  draw(flags, o, width, height, exporting = false, overlays) {
     const gl = this.gl,
       c = this.canvas;
     this.prune(flags);
@@ -166,7 +166,7 @@ export class Renderer {
     for (const [i, { f, points, range }] of visible.entries()) {
       const b = this.mesh(f.cloth);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.texture(f.image));
+      gl.bindTexture(gl.TEXTURE_2D, this.texture(f.image, overlays));
       for (const [n, data, size] of [
         ["position", points, 3],
         ["normal", f.cloth.normals, 3],
@@ -186,7 +186,7 @@ export class Renderer {
       gl.uniform1f(this.uniform.wire, 1);
       for (const [i, { f, range }] of visible.entries()) {
         const b = this.mesh(f.cloth);
-        gl.bindTexture(gl.TEXTURE_2D, this.texture(f.image));
+        gl.bindTexture(gl.TEXTURE_2D, this.texture(f.image, overlays));
         // Vertex data is already in these buffers from the fill pass above.
         for (const [n, size] of [
           ["position", 3],

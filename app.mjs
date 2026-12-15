@@ -1,3 +1,4 @@
+import { encodeLoop } from "./loop-video.mjs";
 import { beginRotate, rotateFromPointer } from "./rotate.mjs";
 import {
   isVideo,
@@ -1805,6 +1806,16 @@ async function simulateLoop(count, fps) {
     active = flags.filter((f) => f.visible && f.animationEnabled !== false),
     bytes = active.reduce((s, f) => s + f.cloth.p.byteLength, 0) * (count + blend);
   if (bytes > 500e6) throw new Error("Слишком длинный цикл для такой сцены. Уменьшите длительность.");
+  // Cross-fade the last part of each video into its opening frames. Frame
+  // zero starts just after that overlap, away from the source file boundary.
+  const media = videos(active).map((v) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = v.videoWidth;
+    canvas.height = v.videoHeight;
+    const step = scene.speed / fps;
+    const overlap = Math.min(Math.floor(count / 2), fps, Math.floor(v.duration / (2 * step)));
+    return { v, start: v.currentTime, step, overlap, ctx: canvas.getContext("2d") };
+  });
   const record = [];
   for (let i = 0; i < count + blend; i++) {
     if (cancel) throw new Error("Экспорт отменён.");
@@ -1812,7 +1823,7 @@ async function simulateLoop(count, fps) {
     record.push(active.map((f) => f.cloth.p.slice()));
     if (i % 10 === 0) status(`Считаю цикл: ${Math.round((i / (count + blend)) * 100)}%`);
   }
-  return (i) => {
+  return async (i) => {
     const t = i < blend ? i / blend : 1,
       w = t * t * (3 - 2 * t);
     active.forEach((f, k) => {
@@ -1825,6 +1836,20 @@ async function simulateLoop(count, fps) {
       }
       f.cloth.computeNormals();
     });
+    const overlays = new Map();
+    await Promise.all(media.map(async ({ v, start, step, overlap, ctx }) => {
+      await seekVideo(v, start + (i + overlap) * step);
+      const j = i + overlap - count;
+      if (j < 0) return;
+      ctx.globalAlpha = 1;
+      ctx.drawImage(v, 0, 0);
+      await seekVideo(v, start + j * step);
+      const u = (j + 1) / overlap;
+      ctx.globalAlpha = u * u * (3 - 2 * u);
+      ctx.drawImage(v, 0, 0);
+      overlays.set(v, ctx.canvas);
+    }));
+    return overlays;
   };
 }
 async function exportSequence() {
@@ -1839,12 +1864,12 @@ async function exportSequence() {
   const loop = $("loop").checked ? await simulateLoop(count, fps) : null;
   for (let frame = 0; frame < count; frame++) {
     if (cancel) throw new Error("Экспорт отменён.");
-    if (loop) loop(frame);
-    else if (frame) await stepAsync(Math.round(60 / fps), (1 / 60) * scene.speed);
+    const overlays = loop ? await loop(frame) : null;
+    if (!loop && frame) await stepAsync(Math.round(60 / fps), (1 / 60) * scene.speed);
     dirty = true;
-    await Promise.all([...starts].map(([v, time]) => seekVideo(v, time + (frame / fps) * scene.speed)));
+    if (!loop) await Promise.all([...starts].map(([v, time]) => seekVideo(v, time + (frame / fps) * scene.speed)));
     if (cancel) throw new Error("Экспорт отменён.");
-    renderer.draw(flags, scene, w, h, true);
+    renderer.draw(flags, scene, w, h, true, overlays);
     const data = new Uint8Array(await (await pngBlob()).arrayBuffer());
     files.push({ name: "cloth_" + String(frame).padStart(5, "0") + ".png", data });
     bytes += data.length;
@@ -1878,14 +1903,35 @@ async function exportVideo() {
   w = Math.max(2, Math.round(w / 2) * 2);
   h = Math.max(2, Math.round(h / 2) * 2);
   const opts = { ...scene, background: scene.background === "transparent" ? "#171817" : scene.background };
-  renderer.draw(flags, opts, w, h, true);
-  const stream = canvas.captureStream(fps),
+  const duration = exportSeconds(), count = duration * fps;
+  const bitrate = Math.min(48e6, Math.max(8e6, Math.round(w * h * fps * 0.15)));
+  const loop = $("loop").checked ? await simulateLoop(count, fps) : null;
+  const drawFrame = async (i) => {
+    if (cancel) throw new Error("Экспорт отменён.");
+    const overlays = await loop(i);
+    renderer.draw(flags, opts, w, h, true, overlays);
+    status(`Запись цикла: ${i + 1} / ${count}`);
+  };
+  if (loop) {
+    await drawFrame(0);
+    const blob = await encodeLoop(canvas, wantMp4, fps, count, bitrate, async (i) => {
+      if (i) await drawFrame(i);
+    });
+    if (cancel) throw new Error("Экспорт отменён.");
+    if (blob) {
+      download(blob, wantMp4 ? "cloth-composition.mp4" : "cloth-composition.webm");
+      status("Цикл сохранён. Для непрерывного воспроизведения включите повтор в плеере.");
+      return;
+    }
+  } else renderer.draw(flags, opts, w, h, true);
+  const manual = loop && globalThis.CanvasCaptureMediaStreamTrack?.prototype.requestFrame;
+  const stream = canvas.captureStream(manual ? 0 : fps),
     chunks = [];
   let recorder;
   try {
     recorder = new MediaRecorder(stream, {
       mimeType: mime,
-      videoBitsPerSecond: Math.min(48e6, Math.max(8e6, Math.round(w * h * fps * 0.15))),
+      videoBitsPerSecond: bitrate,
     });
     const done = new Promise((resolve, reject) => {
       recorder.ondataavailable = (e) => {
@@ -1894,10 +1940,8 @@ async function exportVideo() {
       recorder.onstop = resolve;
       recorder.onerror = () => reject(new Error("Ошибка записи видео."));
     });
-    const duration = exportSeconds(),
-      loop = $("loop").checked ? await simulateLoop(duration * fps, fps) : null;
-    recordingMedia = true;
-    syncVideos(flags, true, scene.speed, status);
+    recordingMedia = !loop;
+    syncVideos(flags, !loop, scene.speed, status);
     recorder.start();
     const start = performance.now(),
       interval = 1000 / fps;
@@ -1906,7 +1950,17 @@ async function exportVideo() {
       lastDraw = 0,
       acc = 0;
     try {
-      while ((performance.now() - start) / 1000 < duration && !cancel) {
+      if (loop) {
+        // MediaRecorder fallback for browsers without the requested WebCodecs encoder.
+        for (let i = 0; i < count && !cancel; i++) {
+          if (i) await drawFrame(i);
+          else renderer.draw(flags, opts, w, h, true);
+          if (manual) stream.getVideoTracks()[0].requestFrame();
+          await new Promise(requestAnimationFrame);
+          drawn++;
+          await new Promise((resolve) => setTimeout(resolve, Math.max(0, start + drawn * interval - performance.now())));
+        }
+      } else while ((performance.now() - start) / 1000 < duration && !cancel) {
         await new Promise(requestAnimationFrame);
         const now = performance.now();
         // The stream samples the canvas at `fps`, so drawing more often is wasted work.
@@ -1915,8 +1969,7 @@ async function exportVideo() {
         acc += Math.min((now - previous) / 1000, 0.1) * scene.speed;
         previous = now;
         const n = Math.min(6, Math.floor(acc * 60));
-        if (loop) loop(Math.min(duration * fps - 1, Math.floor(((now - start) / 1000) * fps)));
-        else if (n) {
+        if (n) {
           acc -= n / 60;
           await stepAsync(n);
         }
